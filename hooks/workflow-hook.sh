@@ -335,6 +335,94 @@ $(printf '%s' "$output" | tail -40)
 $(turn_off_hint ci-hook)" '{decision: "block", reason: $reason}'
 }
 
+token_log_file="$project_dir/artefacts/token-log.jsonl"
+baselines_file="$project_dir/artefacts/token-baselines.md"
+
+baseline_value() {
+  local value
+  value="$(grep -Ei "^[-*][[:space:]]*$1:[[:space:]]*[0-9]+" "$baselines_file" 2>/dev/null | head -1 | sed -E 's/.*:[[:space:]]*([0-9]+).*/\1/')"
+  printf '%s' "${value:-$2}"
+}
+
+token_track() {
+  setting_is_off hooks && return 0
+  setting_is_off token-tracking && return 0
+  local transcript turn line
+  transcript="$(json_field '.transcript_path')"
+  [ -f "$transcript" ] || return 0
+  turn="$(jq -s -c '
+    def prompt_text: if (.message.content|type)=="string" then .message.content
+      else ([.message.content[]? | select(.type=="text") | .text] | join(" ")) end;
+    def is_prompt: .type=="user" and (.isSidechain|not) and (.isMeta|not) and (.toolUseResult==null)
+      and (prompt_text|length>0) and (prompt_text|startswith("<")|not);
+    (map(is_prompt) | rindex(true)) as $at
+    | select($at != null)
+    | .[$at] as $prompt
+    | (.[$at+1:] | map(select(.type=="assistant")) | unique_by(.message.id // .uuid)) as $replies
+    | (.[$at+1:] | map(select(.type=="assistant") | .message.content[]? | select(.type=="tool_use"))) as $tools
+    | ($prompt|prompt_text) as $text
+    | ($text|ascii_downcase) as $lower
+    | {
+        prompt_id: $prompt.uuid,
+        ts: (now|todate),
+        session: $prompt.sessionId,
+        topic: ($text | gsub("\\s+";" ") | .[0:70]),
+        category: (
+          if ($lower|test("commit|merge|push|pull request|\\bpr\\b|branch")) then "git"
+          elif ($lower|test("review|audit")) then "review"
+          elif ($lower|test("bug|fix|error|broken|fail|crash")) then "bug"
+          elif ($lower|test("refactor|rename|clean ?up|simplify")) then "refactor"
+          elif ($lower|test("readme|\\bdocs?\\b")) then "docs"
+          elif ($lower|test("add|new|implement|write|create|build|update|change")) then "feature"
+          elif ($lower|test("\\?|explain|why|how|what|where|which")) then "question"
+          else "other" end),
+        practices: ([
+          (if ($tools|map(select((.name=="Bash") and ((.input.command // "")|test("test|lint|tsc|playwright|vitest|jest|pytest|npm run (build|check)"))) or (.name=="Agent" and ((.input.subagent_type // "")=="code-reviewer")))|length)>0 then "verification-loop" else empty end),
+          (if ($tools|map(select((.name|startswith("mcp__codegraph")) or ((.input.file_path // "")|test("/memory/")) or (.name=="Skill" and ((.input.skill // "")|test("compact")))))|length)>0 then "context-engineering" else empty end),
+          (if ($tools|map(select((.name=="Agent" and ((.input.subagent_type // "")!="code-reviewer")) or (.name=="Skill" and ((.input.skill // "")|test("workflow-configure"))) or ((.input.file_path // "")|test("harness-preferences|\\.claude/(settings|agents)"))))|length)>0 then "harness-configuration" else empty end),
+          (if ([$replies[].message.content[]? | select(.type=="text") | .text] | join(" ") | test("refined (version|prompt)|prompt engineering template")) then "prompt-engineering" else empty end)
+        ]),
+        input_tokens: ($replies|map(.message.usage.input_tokens // 0)|add // 0),
+        output_tokens: ($replies|map(.message.usage.output_tokens // 0)|add // 0),
+        cache_creation_tokens: ($replies|map(.message.usage.cache_creation_input_tokens // 0)|add // 0),
+        cache_read_tokens: ($replies|map(.message.usage.cache_read_input_tokens // 0)|add // 0),
+        codegraph_calls: ($tools|map(select(.name|startswith("mcp__codegraph")))|length),
+        subagent_calls: ($tools|map(select(.name=="Agent"))|length)
+      }
+    | .tokens_used = (.input_tokens + .output_tokens + .cache_creation_tokens)
+  ' "$transcript" 2>/dev/null)"
+  [ -n "$turn" ] || return 0
+  mkdir -p "$(dirname "$token_log_file")"
+  local prompt_id kept
+  prompt_id="$(printf '%s' "$turn" | jq -r '.prompt_id')"
+  kept="$(grep -vF "\"prompt_id\":\"$prompt_id\"" "$token_log_file" 2>/dev/null)"
+  { [ -n "$kept" ] && printf '%s\n' "$kept"; printf '%s\n' "$turn"; } > "$token_log_file"
+  line="$(printf '%s' "$turn" | jq -r '"Token tracking: \(.topic[0:40]) | \(.category) | \(.tokens_used) tokens" + (if (.practices|length)>0 then " | " + (.practices|join(", ")) else "" end)')"
+  jq -n --arg text "$line" '{systemMessage: $text}'
+}
+
+token_report() {
+  [ -s "$token_log_file" ] || { echo "No token log yet: $token_log_file"; return 0; }
+  local since="${1:-1970-01-01}" per_call
+  per_call="$(baseline_value codegraph-tokens-saved-per-call 6000)"
+  jq -s -r --arg since "$since" --argjson per_call "$per_call" '
+    map(select(.ts >= $since)) as $rows
+    | def n: tostring | gsub("(?<=\\d)(?=(\\d{3})+$)";",");
+      def table(key; heading):
+        ($rows | group_by(key) | map({k: (.[0]|key), prompts: length, tokens: (map(.tokens_used)|add), cache: (map(.cache_read_tokens)|add)}) | sort_by(-.tokens))
+        | "| \(heading) | Prompts | Tokens used | Share |\n| --- | --- | --- | --- |\n"
+          + (map("| \(.k) | \(.prompts) | \(.tokens|n) | \(if ($rows|map(.tokens_used)|add)>0 then (.tokens*100/($rows|map(.tokens_used)|add)|round) else 0 end)% |")|join("\n"));
+      ($rows|map(.tokens_used)|add // 0) as $total
+      | ($rows|map(.codegraph_calls)|add // 0) as $cg
+      | "Prompts: \($rows|length)\nTokens used (input + output + cache writes): \($total|n)\nTokens read from cache: \($rows|map(.cache_read_tokens)|add // 0|n)\n\n### By request category\n\n" + table(.category; "Category")
+      + "\n\n### By practice\n\nA prompt counts towards every practice it touched, so shares can add up to more than 100%.\n\n| Practice | Prompts | Tokens used |\n| --- | --- | --- |\n"
+      + ([ "prompt-engineering","context-engineering","harness-configuration","verification-loop" ] | map(. as $p | ($rows|map(select(.practices|index($p)))) | "| \($p) | \(length) | \(map(.tokens_used)|add // 0|n) |") | join("\n"))
+      + "\n\n### Biggest prompts\n\n| Topic | Category | Tokens used |\n| --- | --- | --- |\n"
+      + ($rows|sort_by(-.tokens_used)|.[0:10]|map("| \(.topic) | \(.category) | \(.tokens_used|n) |")|join("\n"))
+      + "\n\n### Estimated tokens saved by the tools\n\n| Tool | Uses | Assumed tokens saved per use | Estimated saved |\n| --- | --- | --- | --- |\n| CodeGraph (`codegraph_explore`) | \($cg) | \($per_call|n) | \($cg*$per_call|n) |\n\nWithout the tools: about \($total + $cg*$per_call|n) tokens. With them: \($total|n)."
+  ' "$token_log_file"
+}
+
 case "$hook_name" in
   commit-pre) commit_pre ;;
   commit-post) commit_post ;;
@@ -347,5 +435,7 @@ case "$hook_name" in
   subagent-roles) subagent_roles ;;
   record-head) record_head ;;
   stop-ci) stop_ci ;;
+  token-track) token_track ;;
+  token-report) token_report "${2:-}" ;;
 esac
 exit 0

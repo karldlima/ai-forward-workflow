@@ -114,3 +114,6 @@ Agent ROI = benchmarked human time estimated - (agent time taken + HIFT)
 ```
 
 HIFT is human intervention fix time, which includes the human's review time.
+## Token usage
+
+[Token tracking](practices/harness-configuration.md) is on by default: after every prompt it logs the topic, request category, tokens used and the practices touched. On request, and at the end of a sprint, the `token-usage` skill turns the log into `artefacts/token-usage.md`: tokens by category and practice, the biggest prompts, and the estimated tokens saved by the workflow's tools. [Governance](../governance.md) reviews it.

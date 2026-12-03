@@ -117,6 +117,7 @@ The workflow's Claude Code hooks are part of the harness. They are installed by 
 | Prompt refinement | `UserPromptSubmit` | `prompt-refinement` |
 | Roles for the team (subagent definitions) | `UserPromptSubmit` | `subagent-roles` |
 | CI after commits, in auto mode, only if the project has no CI of its own | `Stop` | `ci-hook` |
+| Token tracking, on by default | `Stop` | `token-tracking` |
 
 The hooks pass the agent instructions as context. The before hooks for commits and PRs block the command once, only when the message or description does not follow the convention, so the agent can offer to write it, and let the same command through the second time. The after hooks stay silent when the commit or PR already follows the convention. The `stop-ci` hook runs the project's tests when the agent stops in auto mode after making a commit, and sends the agent back to fix failures, up to 5 attempts (see [verification loops](verification-loops.md)); a `record-head` step on each prompt tells it which commit the session started from.
 
@@ -128,6 +129,14 @@ Each hook can be turned off. The switch lives in `artefacts/harness-preferences.
 ```
 
 `hooks: off` turns all of them off. A missing line means on. The user turns them off by telling the agent or running `/workflow-configure`, and each hook tells the user this the first time it speaks.
+
+## Token tracking
+
+On by default, so governance can see where tokens go. After every prompt, the `token-track` hook on `Stop` appends one line to `artefacts/token-log.jsonl`: the prompt's topic (its first words), a request category, the tokens used, the practices the prompt touched (prompt engineering, context engineering, harness configuration, verification loop), and how many times CodeGraph and subagents were used. It reads the counts from the session transcript, so it costs no tokens, and it tells the user the line it logged. A prompt that makes the agent continue, for example after a failed CI check, is logged once with its final totals.
+
+The log is local and git-ignored, like `harness-preferences.md`, because it holds prompt topics; `jira-design initialize` adds it to `.gitignore`. The [`token-usage`](../../../skills/token-usage/SKILL.md) skill turns it into `artefacts/token-usage.md` on request and at the end of a sprint, with the totals by category and practice and an estimate of the tokens the workflow's tools saved. The saving is the uses of a tool times an assumed saving per use, set in `artefacts/token-baselines.md` (CodeGraph is 6,000 tokens per call until governance calibrates it), because what the agent would have spent without a tool cannot be observed. Governance reviews the document ([governance](../../governance.md)).
+
+Turn it off with `token-tracking: off` under Hooks; the log stays and nothing more is added.
 
 ## Human sanity check and agent escalation
 
